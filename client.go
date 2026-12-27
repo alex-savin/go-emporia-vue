@@ -60,6 +60,13 @@ func credentialsFilePath() string {
 	return "./.credentials.yaml"
 }
 
+// Time limits, so that a connection that hangs doesn't block the client, which
+// holds locks while it logs in. Variables, so that tests can shorten them.
+var (
+	requestTimeout = 30 * time.Second // of one attempt of an API request
+	authTimeout    = 30 * time.Second // of a login or token refresh, with retries
+)
+
 // Client is a concurrency-safe Emporia Vue API client. Its read methods may be
 // called from multiple goroutines simultaneously.
 type Client struct {
@@ -139,6 +146,7 @@ func NewClient(logger *slog.Logger, cfg *Config) (*Client, error) {
 	// compounding attempts (and to avoid retrying non-retryable 4xx responses).
 	httpClient := resty.New()
 	httpClient.SetBaseURL(apiURLs["API_ROOT"]).
+		SetTimeout(requestTimeout).
 		SetHeader("authtoken", client.credentials.token.ID)
 
 	client.httpClient = httpClient
@@ -178,7 +186,8 @@ func (c *Client) loadCachedToken() {
 func (c *Client) authLocked() error {
 	defer c.timeTrack("Authentication")()
 
-	ctx := c.context()
+	ctx, cancel := context.WithTimeout(c.context(), authTimeout)
+	defer cancel()
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(c.credentials.cognito.region))
 	if err != nil {
 		c.log.Error("cannot load AWS config", "error", err)
@@ -227,7 +236,8 @@ func (c *Client) authLocked() error {
 func (c *Client) refreshTokenLocked() error {
 	defer c.timeTrack("RefreshToken")()
 
-	ctx := c.context()
+	ctx, cancel := context.WithTimeout(c.context(), authTimeout)
+	defer cancel()
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(c.credentials.cognito.region))
 	if err != nil {
 		c.log.Error("cannot load AWS config", "error", err)
