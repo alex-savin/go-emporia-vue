@@ -58,13 +58,14 @@ func (d *VueDevice) chargerRates() (rate, maxRate int) {
 
 // On turns on the device. For outlets, this enables power output. For EV
 // chargers, this starts charging at the device's configured rate (falling back
-// to the defaults when unset).
+// to the defaults when unset). If it succeeds, Outlet or EvCharger points to the
+// new state that the API returned; if it fails, they are left unchanged.
 func (d *VueDevice) On() {
 	d.setState(true)
 }
 
 // Off turns off the device. For outlets, this disables power output. For EV
-// chargers, this stops charging.
+// chargers, this stops charging. It reports the result like On does.
 func (d *VueDevice) Off() {
 	d.setState(false)
 }
@@ -89,7 +90,7 @@ func (d *VueDevice) setState(on bool) {
 			"chargerOn":               strconv.FormatBool(on),
 			"chargingRate":            strconv.Itoa(chargingRate),
 			"maxChargingRate":         strconv.Itoa(maxChargingRate),
-			"offPeakSchedulesEnabled": "false",
+			"offPeakSchedulesEnabled": strconv.FormatBool(d.EvCharger.OffPeakSchedulesEnabled),
 		}
 		resp = d.vue.execute(apiURLs["API_CHARGER"], "PUT", params, true)
 	default:
