@@ -1,6 +1,11 @@
 package vue
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
 	"testing"
 )
 
@@ -324,5 +329,69 @@ func TestInfoStruct(t *testing.T) {
 	}
 	if info.Firmware != "1.2.3" {
 		t.Fatalf("expected Firmware '1.2.3', got %s", info.Firmware)
+	}
+}
+
+// toggleServer starts a fake API that answers every request with status and body.
+// It returns a client for it, and a function that returns the last request's body.
+func toggleServer(t *testing.T, status int, body string) (client *Client, lastRequest func() map[string]string) {
+	t.Helper()
+	var mu sync.Mutex
+	var last map[string]string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		last = nil
+		_ = json.NewDecoder(r.Body).Decode(&last)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(api.Close)
+
+	setupAuth(t)
+	client, err := login("user", "correct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.httpClient.SetBaseURL(api.URL)
+	return client, func() map[string]string {
+		mu.Lock()
+		defer mu.Unlock()
+		return last
+	}
+}
+
+func TestChargerKeepsOffPeakSchedule(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		client, lastRequest := toggleServer(t, http.StatusOK, `{"chargerOn":true}`)
+		device := &VueDevice{DeviceGid: 1, EvCharger: &EvCharger{OffPeakSchedulesEnabled: enabled}, vue: client}
+		device.On()
+		if got := lastRequest()["offPeakSchedulesEnabled"]; got != strconv.FormatBool(enabled) {
+			t.Errorf("offPeakSchedulesEnabled = %q, want %t", got, enabled)
+		}
+		if !device.EvCharger.ChargerOn {
+			t.Error("the returned state was not applied")
+		}
+	}
+}
+
+// Callers detect a failed command by the unchanged pointer.
+func TestToggleReplacesStateOnlyOnSuccess(t *testing.T) {
+	for _, tt := range []struct {
+		status  int
+		replace bool
+	}{{http.StatusOK, true}, {http.StatusBadRequest, false}} {
+		client, _ := toggleServer(t, tt.status, `{}`)
+		outlet, charger := &Outlet{}, &EvCharger{}
+		plug := &VueDevice{DeviceGid: 1, Outlet: outlet, vue: client}
+		evse := &VueDevice{DeviceGid: 2, EvCharger: charger, vue: client}
+		plug.On()
+		evse.Off()
+		if replaced := plug.Outlet != outlet; replaced != tt.replace {
+			t.Errorf("status %d: outlet replaced = %t, want %t", tt.status, replaced, tt.replace)
+		}
+		if replaced := evse.EvCharger != charger; replaced != tt.replace {
+			t.Errorf("status %d: charger replaced = %t, want %t", tt.status, replaced, tt.replace)
+		}
 	}
 }

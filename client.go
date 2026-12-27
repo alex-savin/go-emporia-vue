@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -27,6 +28,7 @@ type credentials struct {
 	password string
 	token    *token
 	cognito  cognito
+	rejected error // set once Cognito rejects the password; guarded by tokenMu
 }
 
 type token struct {
@@ -34,6 +36,11 @@ type token struct {
 	ID         string `yaml:"id_token"`
 	Refresh    string `yaml:"refresh_token"`
 	Expiration int64  `yaml:"token_expiration"`
+
+	// Username and PasswordHash record the credentials that obtained the
+	// token, so that a cached token is only reused for those credentials.
+	Username     string `yaml:"username,omitempty"`
+	PasswordHash string `yaml:"password_hash,omitempty"`
 }
 
 type cognito struct {
@@ -113,29 +120,16 @@ func NewClient(logger *slog.Logger, cfg *Config) (*Client, error) {
 		log:         logger,
 	}
 
-	credFile := credentialsFilePath()
-	if _, err := os.Stat(credFile); err == nil {
-		t, err := os.ReadFile(credFile)
-		if err != nil {
-			client.log.Error("cannot read .credentials.yaml", "error", err)
-		}
-
-		err = yaml.Unmarshal(t, credentials.token)
-		if err != nil {
-			client.log.Error("cannot unmarshal token from yaml", "error", err)
-		}
-	}
+	client.loadCachedToken()
 
 	// Bootstrap runs single-threaded before the client is shared, so the
 	// *Locked workers are called directly.
-	if client.credentials.token.Expiration == 0 && client.credentials.token.Access == "" && client.credentials.token.Refresh == "" && client.credentials.token.ID == "" {
+	if client.credentials.token.ID == "" {
 		if err := client.authLocked(); err != nil {
 			return nil, err
 		}
-	}
-
-	if client.credentials.token.Expiration < time.Now().Unix() {
-		if err := client.refreshTokenLocked(); err != nil {
+	} else if client.credentials.token.Expiration < time.Now().Unix() {
+		if err := client.renewTokenLocked(); err != nil {
 			return nil, err
 		}
 	}
@@ -151,6 +145,31 @@ func NewClient(logger *slog.Logger, cfg *Config) (*Client, error) {
 	client.GetDevices()
 
 	return client, nil
+}
+
+// loadCachedToken reuses the token cached on disk if it was obtained with this
+// client's username and password. Any other token is ignored, including one
+// cached before credentials were recorded, so that the caller logs in and the
+// password is checked by Cognito.
+func (c *Client) loadCachedToken() {
+	data, err := os.ReadFile(credentialsFilePath())
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			c.log.Error("cannot read token cache", "error", err)
+		}
+		return
+	}
+
+	var cached token
+	if err := yaml.Unmarshal(data, &cached); err != nil {
+		c.log.Error("cannot unmarshal token from yaml", "error", err)
+		return
+	}
+	if cached.Username != c.credentials.username || !passwordMatches(cached.PasswordHash, c.credentials.password) {
+		c.log.Info("cached token does not belong to these credentials; logging in")
+		return
+	}
+	*c.credentials.token = cached
 }
 
 // authLocked performs Cognito user/password authentication and stores the
@@ -180,6 +199,16 @@ func (c *Client) authLocked() error {
 		return err
 	}
 
+	if authResp.AuthenticationResult == nil {
+		return fmt.Errorf("cognito requires an unsupported login challenge: %s", authResp.ChallengeName)
+	}
+
+	hash, err := hashPassword(c.credentials.password)
+	if err != nil {
+		return err
+	}
+	c.credentials.token.Username = c.credentials.username
+	c.credentials.token.PasswordHash = hash
 	c.credentials.token.Access = aws.ToString(authResp.AuthenticationResult.AccessToken)
 	c.credentials.token.ID = aws.ToString(authResp.AuthenticationResult.IdToken)
 	c.credentials.token.Refresh = aws.ToString(authResp.AuthenticationResult.RefreshToken)
@@ -218,6 +247,10 @@ func (c *Client) refreshTokenLocked() error {
 		return err
 	}
 
+	if authResp.AuthenticationResult == nil {
+		return errors.New("cognito returned no token on refresh")
+	}
+
 	c.credentials.token.Access = aws.ToString(authResp.AuthenticationResult.AccessToken)
 	c.credentials.token.ID = aws.ToString(authResp.AuthenticationResult.IdToken)
 	c.credentials.token.Expiration = time.Now().Add(time.Second * time.Duration(authResp.AuthenticationResult.ExpiresIn)).Unix()
@@ -230,13 +263,36 @@ func (c *Client) refreshTokenLocked() error {
 	return nil
 }
 
+// renewTokenLocked refreshes the token, and logs in with the password if Cognito
+// no longer accepts the refresh token (it expires, or is revoked). Once the
+// password is rejected too, it isn't tried again by this client: repeated failed
+// logins would lock the account. The caller must hold tokenMu.
+func (c *Client) renewTokenLocked() error {
+	if c.credentials.rejected != nil {
+		return c.credentials.rejected
+	}
+
+	err := c.refreshTokenLocked()
+	var notAuthorized *types.NotAuthorizedException
+	if !errors.As(err, &notAuthorized) {
+		return err
+	}
+
+	c.log.Info("refresh token no longer accepted; logging in again")
+	err = c.authLocked()
+	if errors.As(err, &notAuthorized) {
+		c.credentials.rejected = err
+	}
+	return err
+}
+
 // ensureValidToken refreshes the token if it has expired. Concurrent callers
 // serialize on tokenMu and the double-check ensures only one refresh happens.
 func (c *Client) ensureValidToken() error {
 	c.tokenMu.Lock()
 	defer c.tokenMu.Unlock()
 	if c.credentials.token.Expiration < time.Now().Unix() {
-		return c.refreshTokenLocked()
+		return c.renewTokenLocked()
 	}
 	return nil
 }
@@ -245,7 +301,7 @@ func (c *Client) ensureValidToken() error {
 func (c *Client) refreshToken() error {
 	c.tokenMu.Lock()
 	defer c.tokenMu.Unlock()
-	return c.refreshTokenLocked()
+	return c.renewTokenLocked()
 }
 
 // tokenID returns the current ID token under tokenMu.
